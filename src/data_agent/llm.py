@@ -2,6 +2,12 @@
 
 Models are named "provider:model", e.g. "openai:gpt-4.1-mini" or "anthropic:claude-sonnet-4-5".
 Every call returns token usage and latency, which the eval harness uses for cost/latency reporting.
+
+Structured outputs: pass a Pydantic model as `schema`. OpenAI gets it as a strict JSON schema
+(with an automatic fallback to plain JSON mode if a model rejects schemas); Anthropic gets the
+schema in the system prompt. Callers still validate the result against the model, so behaviour
+is the same whichever path was used.
+
 A scripted FakeLLM is provided for tests, so the test suite never needs an API key.
 """
 
@@ -14,6 +20,8 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+from pydantic import BaseModel
 
 
 @dataclass
@@ -28,11 +36,31 @@ class LLMResponse:
 class LLM(Protocol):
     model: str
 
-    def complete(self, system: str, user: str, *, json_mode: bool = False) -> LLMResponse: ...
+    def complete(
+        self, system: str, user: str, *, json_mode: bool = False, schema: type[BaseModel] | None = None
+    ) -> LLMResponse: ...
 
 
 class LLMError(RuntimeError):
     pass
+
+
+def strict_json_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Pydantic JSON schema adapted to OpenAI strict mode: every object closed
+    (additionalProperties: false), every property required, no defaults."""
+
+    def fix(node: Any) -> Any:
+        if isinstance(node, dict):
+            node = {k: fix(v) for k, v in node.items() if k != "default"}
+            if node.get("type") == "object" and "properties" in node:
+                node["additionalProperties"] = False
+                node["required"] = list(node["properties"])
+            return node
+        if isinstance(node, list):
+            return [fix(v) for v in node]
+        return node
+
+    return fix(model.model_json_schema())
 
 
 # --------------------------------------------------------------------------------------
@@ -57,8 +85,11 @@ class OpenAILLM:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.client = OpenAI(max_retries=3, timeout=60)
+        self.supports_schema = True  # flipped off if the model rejects json_schema
 
-    def complete(self, system: str, user: str, *, json_mode: bool = False) -> LLMResponse:
+    def complete(
+        self, system: str, user: str, *, json_mode: bool = False, schema: type[BaseModel] | None = None
+    ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -66,10 +97,34 @@ class OpenAILLM:
         }
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
-        if json_mode:
+        if schema is not None and self.supports_schema:
+            kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": strict_json_schema(schema),
+                    "strict": True,
+                },
+            }
+        elif json_mode or schema is not None:
             kwargs["response_format"] = {"type": "json_object"}
         start = time.perf_counter()
-        resp = self.client.chat.completions.create(**kwargs)
+        try:
+            resp = self.client.chat.completions.create(**kwargs)
+        except Exception as e:
+            from openai import BadRequestError
+
+            schema_rejected = (
+                isinstance(e, BadRequestError)
+                and schema is not None
+                and self.supports_schema
+                and any(k in str(e).lower() for k in ("response_format", "json_schema", "structured output"))
+            )
+            if not schema_rejected:  # e.g. context length or content filter: surface it, don't mask it
+                raise
+            # Model doesn't support structured outputs: fall back to JSON mode from now on.
+            self.supports_schema = False
+            return self.complete(system, user, json_mode=True, schema=schema)
         usage = resp.usage
         return LLMResponse(
             text=resp.choices[0].message.content or "",
@@ -92,8 +147,15 @@ class AnthropicLLM:
         self.max_tokens = max_tokens
         self.client = Anthropic(max_retries=3, timeout=60)
 
-    def complete(self, system: str, user: str, *, json_mode: bool = False) -> LLMResponse:
-        if json_mode:
+    def complete(
+        self, system: str, user: str, *, json_mode: bool = False, schema: type[BaseModel] | None = None
+    ) -> LLMResponse:
+        if schema is not None:
+            system += (
+                "\n\nRespond with a single JSON object matching this JSON schema, with no prose and "
+                f"no code fences:\n{json.dumps(schema.model_json_schema())}"
+            )
+        elif json_mode:
             system += "\n\nRespond with a single JSON object only, no prose and no code fences."
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -115,7 +177,13 @@ class AnthropicLLM:
         )
 
 
-PROVIDERS: dict[str, Callable[..., LLM]] = {"openai": OpenAILLM, "anthropic": AnthropicLLM}
+def _oracle(model: str, **kwargs: Any) -> LLM:
+    from data_agent.evals.oracle import OracleLLM  # eval-only provider; imported lazily
+
+    return OracleLLM(model)
+
+
+PROVIDERS: dict[str, Callable[..., LLM]] = {"openai": OpenAILLM, "anthropic": AnthropicLLM, "oracle": _oracle}
 
 
 def make_llm(name: str | None = None, **kwargs: Any) -> LLM:
@@ -176,8 +244,10 @@ class FakeLLM:
         self.model = model
         self.calls: list[dict[str, Any]] = []
 
-    def complete(self, system: str, user: str, *, json_mode: bool = False) -> LLMResponse:
-        self.calls.append({"system": system, "user": user, "json_mode": json_mode})
+    def complete(
+        self, system: str, user: str, *, json_mode: bool = False, schema: type[BaseModel] | None = None
+    ) -> LLMResponse:
+        self.calls.append({"system": system, "user": user, "json_mode": json_mode, "schema": schema})
         if not self.responses:
             raise LLMError("FakeLLM ran out of scripted responses")
         r = self.responses.pop(0)

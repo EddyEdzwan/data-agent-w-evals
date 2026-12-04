@@ -167,7 +167,7 @@ def test_invalid_planner_decision_fails_closed(warehouse):
     agent, llm = make(warehouse, [{"decision": "DROP", "tables": ["trades"]}])
     res = agent.ask("How many trades?")
     assert res.status == "failed" and res.sql is None and len(llm.calls) == 1
-    assert "invalid decision" in res.error
+    assert "PlanOutput" in res.error
 
 
 def test_error_history_keeps_root_cause(warehouse):

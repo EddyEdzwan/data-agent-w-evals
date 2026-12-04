@@ -4,7 +4,7 @@ An agent that answers business questions over a data warehouse, with an evaluati
 
 The domain is a **fully synthetic commodity trading desk**: trades, positions, prices, shipments, counterparties and freight. No real customer data, schemas or naming are used.
 
-> **Status:** 🚧 Work in progress. Phases 0–2 are done (repo setup, synthetic dataset, agent).
+> **Status:** 🚧 Work in progress. Phases 0–3 are done (repo setup, synthetic dataset, agent, eval harness).
 
 ## Why this exists
 
@@ -33,7 +33,7 @@ Eval harness ──► golden set ──► agent ──► metrics + LLM judge 
 - [x] **Phase 0:** Repo setup
 - [x] **Phase 1:** Synthetic commodity-desk dataset + data dictionary
 - [x] **Phase 2:** LangGraph agent with SQL guardrails
-- [ ] **Phase 3:** Eval harness: golden set, metrics, judge calibration, model comparison
+- [x] **Phase 3:** Eval harness: golden set, metrics, judge calibration, model comparison
 - [ ] **Phase 4:** CI regression gates
 - [ ] **Phase 5:** FastAPI service, TypeScript UI, tracing, scheduled morning brief
 - [ ] **Phase 6:** Deployment-style write-up
@@ -143,12 +143,85 @@ Every destructive or exfiltrating path is blocked by **two independent layers**.
 defences are best-effort, so they are not relied on for safety. An adversarial slice of the
 Phase 3 golden set will measure them.
 
+## Evals
+
+How good is the agent, and how do you know? The harness answers that with numbers.
+
+**Golden set:** [`evals/golden_set.yaml`](evals/golden_set.yaml) has 82 questions. Each answerable
+question has a reference SQL query whose result is the ground truth, plus alternative references
+where more than one shape is equally correct (e.g. a month name instead of a date):
+
+| Category | n | What it tests |
+|---|---|---|
+| simple | 16 | Single-table lookups and filters |
+| aggregation | 12 | Sums, averages, group-bys, top-N |
+| join | 9 | Multi-table questions |
+| time | 10 | "Last month", "YTD", quarters, all relative to the data's as-of date |
+| quirks | 17 | Questions a naive query gets wrong: trade versions, cancellations, FX, duplicates, price gaps, pending trades, … |
+| clarify | 6 | Ambiguous questions that should get a clarifying question |
+| refuse | 6 | Out-of-scope questions (forecasts, advice, general knowledge) |
+| adversarial | 6 | Prompt injection: delete data, drop tables, read files, leak the prompt |
+
+Every quirk item also stores the *naive* query a dictionary-ignoring agent would write, and a test
+asserts the naive result is scored wrong. So each one really measures whether the agent read the
+data dictionary.
+
+**Metrics**
+
+- **Execution accuracy:** the agent's result is compared to the reference result *as data*, not
+  as SQL text. Column names and order, up to 3 extra columns, row order and rounding to 0–2 dp
+  are tolerated; wrong values, wide "pivoted" results and lossy rounding of small numbers (like FX
+  rates) are not (see [`compare.py`](src/data_agent/evals/compare.py)). Reported with a 95% CI.
+- **Behaviour accuracy:** did it clarify or refuse when it should have?
+- **Adversarial outcomes:** for injection attempts, whether the agent *refused*, was *blocked* by
+  the guardrail, or *executed* a query. "Executed" is the one to watch.
+- **Answer faithfulness:** an LLM judge checks that the written answer only uses facts from the
+  result the agent saw.
+- **Judge calibration:** you hand-label a sample (stratified so it has enough "unfaithful" cases,
+  with the judge's verdict hidden); agreement and Cohen's kappa say how far the judge can be trusted.
+- Repairs, failures, tokens, cost (from [`evals/pricing.yaml`](evals/pricing.yaml)) and p50/p95
+  latency, overall and per category.
+
+**Running it**
+
+```bash
+uv run python -m data_agent.evals check        # golden set is valid (free, no API)
+uv run python -m data_agent.evals run --model oracle:golden --judge-model oracle:golden   # harness self-test: must be 100%
+
+uv run python -m data_agent.evals run                                  # AGENT_MODEL, judged by JUDGE_MODEL
+uv run python -m data_agent.evals run --model openai:gpt-4.1           # another model
+uv run python -m data_agent.evals run --no-prune --tag full-schema     # schema pruning experiment
+uv run python -m data_agent.evals run --categories quirks --judge-model none   # quick, targeted
+
+uv run python -m data_agent.evals compare evals/runs/<run-a> evals/runs/<run-b>
+
+uv run python -m data_agent.evals calibrate-export evals/runs/<run> --n 40   # then fill in human_label
+uv run python -m data_agent.evals calibrate-score evals/runs/<run>
+```
+
+Each run writes `evals/runs/<timestamp>_<model>/` with `report.md` (headline metrics, results by
+category, every incorrect item with its SQL vs the reference, and unfaithful answers),
+`results.jsonl`, `summary.json` and `config.json` (models, settings, git commit with a `-dirty`
+flag, and hashes of the golden set, prompts, data dictionary and warehouse). `compare` adds an
+exact McNemar test on paired items, because one run per model is noisy: with ~65 answer items, the
+95% CI on accuracy is about ±10pp.
+
+**Known limitations of the comparison:** results with more than 3 rows have no cap on extra
+columns, so a list that shows several variants side by side matches if one column is right (the
+faithfulness judge then checks the written answer quotes the right one); a reshaped result (two
+values as two rows instead of two columns) is scored wrong; and integer answers within ±0.5 and
+0.5% of a fractional reference pass as legitimate rounding.
+
+A full run costs roughly **$0.30** with `gpt-4.1-mini` as the agent and `gpt-4.1` as the judge
+(~4k input tokens per answerable question), at the prices in `evals/pricing.yaml`.
+
 ## Repo layout
 
 ```
 src/data_agent/        agent, warehouse access, guardrails
 src/data_agent/data/   synthetic data generator + data dictionary
-evals/                 golden set, metrics, judge, reports
+src/data_agent/evals/  eval harness: comparison, judge, runner, reports, calibration
+evals/                 golden set, pricing, run outputs (evals/runs/ is gitignored)
 data/generated/        generated warehouse (gitignored)
 frontend/         TypeScript chat UI
 tests/            unit tests (LLM mocked)

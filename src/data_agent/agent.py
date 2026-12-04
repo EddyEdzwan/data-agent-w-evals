@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, ValidationError
 
 from data_agent import prompts
 from data_agent.data.dictionary import all_objects, load_dictionary, render_for_prompt, render_overview
@@ -52,6 +53,27 @@ def strip_fence_tags(text: str) -> str:
         if new == text:
             return text
         text = new
+
+
+# ---- structured outputs for each LLM step ---------------------------------------------
+
+
+class PlanOutput(BaseModel):
+    # Constrained in the schema (enforced by OpenAI strict mode); any other value fails validation,
+    # which the agent treats as a planner failure: it fails closed and runs no query.
+    decision: Literal["answer", "clarify", "refuse"]
+    tables: list[str] = []
+    clarifying_question: str | None = None
+    reason: str = ""
+
+
+class SqlOutput(BaseModel):
+    sql: str
+    assumptions: str = ""
+
+
+class AnswerOutput(BaseModel):
+    answer: str
 
 
 class StepLLMError(LLMError):
@@ -237,7 +259,7 @@ class DataAgent:
         system = prompts.PLAN_SYSTEM.format(overview=render_overview())
         user = f"<question>\n{fence(s['question'])}\n</question>"
         try:
-            resp, data = self._call_json(system, user)
+            resp, data = self._call_json(system, user, PlanOutput)
         except StepLLMError as e:
             return self._llm_failure(
                 s, "plan", e, status="failed", answer=f"Sorry, something went wrong: {e}"
@@ -286,7 +308,7 @@ class DataAgent:
             user = prompts.SQL_USER.format(question=question)
             name = "write_sql"
         try:
-            resp, data = self._call_json(system, user)
+            resp, data = self._call_json(system, user, SqlOutput)
         except StepLLMError as e:
             return {"attempts": attempts, **self._llm_failure(s, name, e)}
         sql = str(data.get("sql") or "").strip().rstrip(";").strip()
@@ -340,7 +362,7 @@ class DataAgent:
             table=fence(table),
         )
         try:
-            resp, data = self._call_json(prompts.ANSWER_SYSTEM, user)
+            resp, data = self._call_json(prompts.ANSWER_SYSTEM, user, AnswerOutput)
         except StepLLMError as e:
             # The query succeeded, so return the table rather than failing the whole question.
             fallback = result.to_markdown(limit=20)
@@ -364,15 +386,20 @@ class DataAgent:
 
     # ---- helpers ---------------------------------------------------------------------
 
-    def _call_json(self, system: str, user: str) -> tuple[LLMResponse, dict[str, Any]]:
+    def _call_json(
+        self, system: str, user: str, schema: type[BaseModel]
+    ) -> tuple[LLMResponse, dict[str, Any]]:
         try:
-            resp = self.llm.complete(system, user, json_mode=True)
+            resp = self.llm.complete(system, user, json_mode=True, schema=schema)
         except Exception as e:  # provider, network, auth errors
             raise StepLLMError(f"{type(e).__name__}: {e}", "llm_call") from e
         try:
-            return resp, parse_json(resp.text)
+            return resp, schema.model_validate(parse_json(resp.text)).model_dump()
         except LLMError as e:
             raise StepLLMError(str(e), "llm_output", resp) from e
+        except ValidationError as e:
+            msg = f"Model output did not match {schema.__name__}: {e.errors()[0]['msg']}"
+            raise StepLLMError(msg, "llm_output", resp) from e
 
     def _error(self, s: AgentState, msg: str, kind: ErrorKind, step: dict[str, Any]) -> AgentState:
         return {

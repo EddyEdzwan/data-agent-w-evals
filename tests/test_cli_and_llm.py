@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from data_agent import cli
@@ -161,3 +163,118 @@ def test_anthropic_adapter_matches_sdk(monkeypatch, temperature):
     assert r.text == '{"ok": 1}' and r.model == "anthropic:claude-sonnet-4-5"
     assert "JSON" in stub.kwargs["system"]
     assert ("extra_body" in stub.kwargs) == (temperature is not None)
+
+
+# ---- structured outputs -------------------------------------------------------------------
+
+
+def test_strict_json_schema_shape():
+    from data_agent.agent import PlanOutput
+    from data_agent.llm import strict_json_schema
+
+    s = strict_json_schema(PlanOutput)
+    assert s["additionalProperties"] is False
+    assert set(s["required"]) == {"decision", "tables", "clarifying_question", "reason"}
+    assert "default" not in json.dumps(s)
+
+
+def test_openai_sends_json_schema(monkeypatch):
+    from data_agent.agent import SqlOutput
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    llm = make_llm("openai:gpt-4.1-mini")
+    stub = _Stub(llm.client.chat.completions.create, _openai_response())
+    llm.client.chat.completions = stub
+    llm.complete("sys", "user", json_mode=True, schema=SqlOutput)
+    rf = stub.kwargs["response_format"]
+    assert (
+        rf["type"] == "json_schema"
+        and rf["json_schema"]["name"] == "SqlOutput"
+        and rf["json_schema"]["strict"]
+    )
+
+
+def test_openai_falls_back_to_json_mode_when_schema_rejected(monkeypatch):
+    import httpx
+    import openai
+
+    from data_agent.agent import SqlOutput
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    llm = make_llm("openai:gpt-4.1-mini")
+    seen = []
+
+    class Completions:
+        def create(self, **kwargs):
+            seen.append(kwargs["response_format"]["type"])
+            if kwargs["response_format"]["type"] == "json_schema":
+                req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+                raise openai.BadRequestError(
+                    "Invalid parameter: 'response_format' of type 'json_schema' is not supported",
+                    response=httpx.Response(400, request=req),
+                    body=None,
+                )
+            return _openai_response()
+
+    llm.client.chat.completions = Completions()
+    assert llm.complete("s", "u", schema=SqlOutput).text == '{"ok": 1}'
+    llm.complete("s", "u", schema=SqlOutput)  # remembers: goes straight to json_object
+    assert seen == ["json_schema", "json_object", "json_object"]
+
+
+def test_anthropic_puts_schema_in_system_prompt(monkeypatch):
+    from data_agent.agent import SqlOutput
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    llm = make_llm("anthropic:claude-sonnet-4-5")
+    stub = _Stub(llm.client.messages.create, _anthropic_response())
+    llm.client.messages = stub
+    llm.complete("sys", "user", schema=SqlOutput)
+    assert '"sql"' in stub.kwargs["system"] and "JSON schema" in stub.kwargs["system"]
+
+
+def test_agent_rejects_output_not_matching_schema(warehouse):
+    from data_agent.agent import DataAgent
+
+    agent = DataAgent(
+        FakeLLM(
+            [
+                {"decision": "answer", "tables": ["trades"]},
+                {"query": "SELECT 1"},
+                {"sql": "SELECT 1"},
+                {"answer": "1"},
+            ]
+        ),
+        warehouse,
+    )
+    res = agent.ask("q")
+    assert res.status == "answered" and "SqlOutput" in res.errors[0]
+
+
+def test_openai_other_bad_requests_are_not_masked(monkeypatch):
+    import httpx
+    import openai
+
+    from data_agent.agent import SqlOutput
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    llm = make_llm("openai:gpt-4.1-mini")
+
+    class Completions:
+        def create(self, **kwargs):
+            req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+            raise openai.BadRequestError(
+                "maximum context length exceeded", response=httpx.Response(400, request=req), body=None
+            )
+
+    llm.client.chat.completions = Completions()
+    with pytest.raises(openai.BadRequestError):
+        llm.complete("s", "u", schema=SqlOutput)
+    assert llm.supports_schema  # one unrelated error must not switch the run to JSON mode
+
+
+def test_plan_schema_constrains_decision():
+    from data_agent.agent import PlanOutput
+    from data_agent.llm import strict_json_schema
+
+    assert strict_json_schema(PlanOutput)["properties"]["decision"]["enum"] == ["answer", "clarify", "refuse"]
