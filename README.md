@@ -110,8 +110,11 @@ original text), result rows, the exact table the answer model saw, every error, 
 model, tokens and latency, **including failed LLM calls**, so cost is never undercounted.
 
 ```bash
-uv run python -m data_agent.cli "What is our net position in Brent by delivery month?"
-uv run python -m data_agent.cli --json "Which counterparties had the most demurrage in 2026?"
+uv run python -m data_agent.cli "What is our net position in Brent by delivery month?"   # answer only
+uv run python -m data_agent.cli --show-sql --show-table "..."   # plus the SQL and result table
+uv run python -m data_agent.cli -v "..."                        # plus errors, model, tokens, timing
+uv run python -m data_agent.cli --json "..."                    # full structured result
+uv run python -m data_agent.cli --max-rows 200 --timeout 5 "..."  # or MAX_ROWS / QUERY_TIMEOUT_S in .env
 uv run python -m data_agent.cli --model anthropic:claude-sonnet-4-5 "..."
 uv run pytest -m live        # live smoke tests against a real model (needs an API key; excluded by default)
 ```

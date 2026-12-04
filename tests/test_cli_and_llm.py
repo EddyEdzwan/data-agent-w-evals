@@ -29,16 +29,83 @@ def test_cli_config_error_is_one_line_hint(capsys, warehouse_path):
 def test_cli_prints_errors_on_failure(monkeypatch, capsys, warehouse_path):
     bad = {"sql": "SELECT nope FROM trades"}
     monkeypatch.setattr(cli, "make_llm", lambda _: FakeLLM([PLAN, bad, bad, bad]))
-    code = cli.main(["--warehouse", str(warehouse_path), "How many trades?"])
+    code = cli.main(["-v", "--warehouse", str(warehouse_path), "How many trades?"])
     out = capsys.readouterr().out
-    assert code == 1 and "database:" in out and "Last attempted SQL" in out
+    assert code == 1 and "[failed]" in out and "database:" in out and "Last attempted SQL" in out
 
 
 def test_cli_happy_path(monkeypatch, capsys, warehouse_path):
     responses = [PLAN, {"sql": "SELECT COUNT(*) AS n FROM trades"}, {"answer": "Lots."}]
     monkeypatch.setattr(cli, "make_llm", lambda _: FakeLLM(responses))
     assert cli.main(["--warehouse", str(warehouse_path), "How many trades?"]) == 0
-    assert "[answered] Lots." in capsys.readouterr().out
+    assert capsys.readouterr().out.strip() == "Lots."  # default: answer only
+
+
+def _run(monkeypatch, capsys, warehouse_path, *flags):
+    responses = [PLAN, {"sql": "SELECT COUNT(*) AS n FROM trades"}, {"answer": "Lots."}]
+    monkeypatch.setattr(cli, "make_llm", lambda _: FakeLLM(responses))
+    assert cli.main([*flags, "--warehouse", str(warehouse_path), "How many trades?"]) == 0
+    return capsys.readouterr().out
+
+
+def test_cli_show_sql_only(monkeypatch, capsys, warehouse_path):
+    out = _run(monkeypatch, capsys, warehouse_path, "--show-sql")
+    assert "SELECT COUNT(*)" in out and "| n |" not in out and "tokens" not in out
+
+
+def test_cli_show_table_only(monkeypatch, capsys, warehouse_path):
+    out = _run(monkeypatch, capsys, warehouse_path, "--show-table")
+    assert "| n |" in out and "SQL (" not in out
+
+
+def test_cli_verbose_shows_everything(monkeypatch, capsys, warehouse_path):
+    out = _run(monkeypatch, capsys, warehouse_path, "-v")
+    assert "SQL (1 attempt(s))" in out and "| n |" in out and "tokens" in out
+
+
+def _capture_warehouse(monkeypatch):
+    seen = {}
+    real = cli.DuckDBWarehouse
+
+    def spy(path, **kw):
+        seen.update(kw)
+        return real(path, **kw)
+
+    monkeypatch.setattr(cli, "DuckDBWarehouse", spy)
+    return seen
+
+
+def test_cli_limits_from_flags(monkeypatch, capsys, warehouse_path):
+    seen = _capture_warehouse(monkeypatch)
+    _run(monkeypatch, capsys, warehouse_path, "--max-rows", "7", "--timeout", "2.5")
+    assert seen == {"max_rows": 7, "timeout_s": 2.5}
+
+
+def test_cli_limits_from_env(monkeypatch, capsys, warehouse_path):
+    monkeypatch.setenv("MAX_ROWS", "42")
+    monkeypatch.setenv("QUERY_TIMEOUT_S", "3")
+    seen = _capture_warehouse(monkeypatch)
+    _run(monkeypatch, capsys, warehouse_path)
+    assert seen == {"max_rows": 42, "timeout_s": 3.0}
+
+
+def test_cli_flags_override_env(monkeypatch, capsys, warehouse_path):
+    monkeypatch.setenv("MAX_ROWS", "42")
+    seen = _capture_warehouse(monkeypatch)
+    _run(monkeypatch, capsys, warehouse_path, "--max-rows", "5")
+    assert seen["max_rows"] == 5
+
+
+@pytest.mark.parametrize("flags", [["--max-rows", "0"], ["--timeout", "-1"], ["--max-rows", "abc"]])
+def test_cli_rejects_bad_limits(flags, warehouse_path):
+    with pytest.raises(SystemExit):
+        cli.main([*flags, "--warehouse", str(warehouse_path), "q"])
+
+
+def test_cli_rejects_bad_env(monkeypatch, warehouse_path):
+    monkeypatch.setenv("QUERY_TIMEOUT_S", "soon")
+    with pytest.raises(SystemExit, match="QUERY_TIMEOUT_S"):
+        cli.main(["--warehouse", str(warehouse_path), "q"])
 
 
 # ---- provider adapters: the kwargs we send must match the installed SDK's signature ----
