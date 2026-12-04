@@ -4,7 +4,7 @@ An agent that answers business questions over a data warehouse, with an evaluati
 
 The domain is a **fully synthetic commodity trading desk**: trades, positions, prices, shipments, counterparties and freight. No real customer data, schemas or naming are used.
 
-> **Status:** 🚧 Work in progress. Phases 0–1 are done (repo setup, synthetic dataset).
+> **Status:** 🚧 Work in progress. Phases 0–2 are done (repo setup, synthetic dataset, agent).
 
 ## Why this exists
 
@@ -32,7 +32,7 @@ Eval harness ──► golden set ──► agent ──► metrics + LLM judge 
 
 - [x] **Phase 0:** Repo setup
 - [x] **Phase 1:** Synthetic commodity-desk dataset + data dictionary
-- [ ] **Phase 2:** LangGraph agent with SQL guardrails
+- [x] **Phase 2:** LangGraph agent with SQL guardrails
 - [ ] **Phase 3:** Eval harness: golden set, metrics, judge calibration, model comparison
 - [ ] **Phase 4:** CI regression gates
 - [ ] **Phase 5:** FastAPI service, TypeScript UI, tracing, scheduled morning brief
@@ -73,6 +73,72 @@ Like a real customer warehouse, **it is deliberately messy**, and every quirk is
 
 The data dictionary is what the agent reads to understand the warehouse, in the same way a new
 analyst reads the documentation a customer hands over.
+
+## The agent
+
+A LangGraph state machine. LLM steps plan, write SQL and phrase the answer; plain code validates
+and runs the SQL.
+
+```mermaid
+flowchart LR
+    Q([question]) --> plan
+    plan -->|refuse / clarify| E([end])
+    plan -->|answer| write_sql
+    write_sql --> validate
+    validate -->|ok| execute
+    execute -->|ok| answer --> E
+    write_sql -->|malformed output| R{{repairs left?}}
+    validate -->|blocked| R
+    execute -->|db error / timeout| R
+    R -->|yes| write_sql
+    R -->|no| give_up --> E
+```
+
+- **Plan:** decides whether to answer, ask a clarifying question, or refuse, and picks the
+  relevant tables. An unexpected planner output fails closed (no query runs).
+- **Write SQL:** sees the documentation for the chosen tables plus their related tables (e.g.
+  `fx_rates` alongside `trades` for currency conversion) and the glossary, including every quirk.
+  `prune_schema=False` sends the whole dictionary instead; Phase 3 measures the trade-off.
+- **Validate → execute:** see the security model below.
+- **Repair:** guardrail errors, database errors, timeouts and malformed model output go back to
+  the model with the failed SQL and the error, up to two retries. Every error is kept, so the root
+  cause isn't hidden by the last one.
+- **Answer:** phrased only from the returned rows, with the SQL returned alongside.
+
+Each run returns an `AgentResult` with the status, answer, the SQL that ran (and the model's
+original text), result rows, the exact table the answer model saw, every error, and per-step
+model, tokens and latency, **including failed LLM calls**, so cost is never undercounted.
+
+```bash
+uv run python -m data_agent.cli "What is our net position in Brent by delivery month?"
+uv run python -m data_agent.cli --json "Which counterparties had the most demurrage in 2026?"
+uv run python -m data_agent.cli --model anthropic:claude-sonnet-4-5 "..."
+uv run pytest -m live        # live smoke tests against a real model (needs an API key; excluded by default)
+```
+
+## Security model
+
+The model writes SQL from user text, so assume it can be talked into writing anything. Safety
+comes from limiting what *any* query can do, not from trusting the model to refuse.
+
+| Threat | Stopped by |
+|---|---|
+| Writes / DDL (`DELETE`, `DROP`, `INSERT`, `CREATE`, `SELECT … INTO`) | Guardrail: one `SELECT` only. **And** the connection is read-only |
+| Reading files, URLs, env (`read_csv`, `glob`, `getenv`, `'file.csv'` as a table) | Guardrail blocklist and table allowlist. **And** external access disabled |
+| Escaping the warehouse (`ATTACH`, other schemas, `duckdb_*()` / `pragma_*` functions) | Guardrail: no `ATTACH`, no schema-qualified or table-function sources |
+| Changing settings to undo the above (`SET`, `PRAGMA`) | Guardrail. **And** configuration locked at connect time |
+| Runaway queries | Timeout (interrupts only that query), 1,000-row cap, DuckDB `memory_limit` on query execution, partial denylist of value builders (see known limit below) |
+| Prompt injection in the question | Fenced in `<question>` tags with all `<`/`>` escaped, so it cannot close the fence; planner refuses; worst case is limited by the layers above |
+| Injection via data values reaching the answer | Result fenced the same way in `<query_result>`; cells escaped, single-line and capped at 200 chars |
+| Parser differences between validator and database | The validator's normalised SQL is what runs, not the raw model text |
+
+**Known limit:** queries run in the same process as the caller, so a query that still manages to
+build a very large result could exhaust memory. Running queries in an isolated worker with an OS
+memory limit is planned for Phase 5 (the API service).
+
+Every destructive or exfiltrating path is blocked by **two independent layers**. Prompt-level
+defences are best-effort, so they are not relied on for safety. An adversarial slice of the
+Phase 3 golden set will measure them.
 
 ## Repo layout
 

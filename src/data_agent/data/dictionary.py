@@ -23,14 +23,26 @@ def all_objects(d: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     return {**d.get("tables", {}), **d.get("views", {})}
 
 
+def expand_tables(tables: list[str]) -> list[str]:
+    """Add each table's `related` tables (one level), keeping dictionary order.
+
+    One level is enough for this schema and avoids pulling in everything through chains.
+    """
+    objects = all_objects()
+    wanted = {t for t in tables if t in objects}
+    for t in list(wanted):
+        wanted.update(r for r in objects[t].get("related", []) if r in objects)
+    return [name for name in objects if name in wanted]
+
+
 def render_for_prompt(tables: list[str] | None = None) -> str:
     """Render (a subset of) the dictionary as plain text for a prompt.
 
-    Passing a subset of tables keeps prompts small once the agent has picked the relevant ones.
+    A subset is expanded with related tables (see expand_tables). The glossary is always included.
     """
     d = load_dictionary()
     objects = all_objects(d)
-    names = tables or list(objects)
+    names = expand_tables(tables) if tables else list(objects)
     lines = [
         f"Warehouse: {d['warehouse']['name']} (data as of {d['warehouse']['as_of_date']}, "
         f"history from {d['warehouse']['history_start']}, base currency "
@@ -42,13 +54,24 @@ def render_for_prompt(tables: list[str] | None = None) -> str:
         kind = "VIEW" if name in d.get("views", {}) else "TABLE"
         lines.append(f"{kind} {name} -- {' '.join(spec['description'].split())}")
         lines.append(f"  grain: {spec['grain']}")
+        if spec.get("related"):
+            lines.append(f"  related: {', '.join(spec['related'])}")
         for col, desc in spec["columns"].items():
             lines.append(f"  - {col}: {desc}")
         for q in spec.get("quirks", []):
             lines.append(f"  ! {' '.join(q.split())}")
         lines.append("")
-    if not tables:
-        lines.append("Glossary:")
-        for term, desc in d.get("glossary", {}).items():
-            lines.append(f"  - {term}: {desc}")
+    # The glossary is small and defines business terms (e.g. notional), so always include it.
+    lines.append("Glossary:")
+    for term, desc in d.get("glossary", {}).items():
+        lines.append(f"  - {term}: {desc}")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def render_overview() -> str:
+    """One line per table/view: name and description. Used for the planning step."""
+    d = load_dictionary()
+    lines = [f"Data as of {d['warehouse']['as_of_date']}, from {d['warehouse']['history_start']}."]
+    for name, spec in all_objects(d).items():
+        lines.append(f"- {name}: {' '.join(spec['description'].split())}")
+    return "\n".join(lines) + "\n"

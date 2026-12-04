@@ -3,6 +3,9 @@
 # This is what the agent reads to understand the warehouse, in the same way a new analyst
 # would read the documentation a customer hands over. Every table and column in the
 # warehouse must be documented here (enforced by tests/test_data.py).
+#
+# `related` lists tables usually needed alongside a table (e.g. fx_rates to convert trade
+# prices to USD). When the agent picks a subset of tables, related tables are always included.
 
 warehouse:
   name: Commodity trading desk (synthetic)
@@ -43,6 +46,7 @@ tables:
 
   counterparties:
     description: Companies the desk trades with.
+    related: [trades]
     grain: counterparty_id
     quirks:
       - country mixes full country names ("Singapore") and ISO-2 codes ("SG"). Use region,
@@ -63,6 +67,7 @@ tables:
 
   prices:
     description: Daily benchmark settlement price per commodity, in USD per unit.
+    related: [commodities]
     grain: price_date, commodity_code
     quirks:
       - No rows on weekends and holidays, and a few business days are missing at random.
@@ -93,6 +98,7 @@ tables:
     description: >
       Every trade booked by the desk, including amendments. One row per trade VERSION, not
       per trade.
+    related: [fx_rates, commodities, counterparties, traders]
     grain: trade_id, trade_version
     quirks:
       - Amended trades have several rows. Only the row with the highest trade_version for a
@@ -126,6 +132,7 @@ tables:
 
   shipments:
     description: Physical cargo movements for confirmed trades in physical books.
+    related: [trades, fx_rates]
     grain: shipment_id
     quirks:
       - Paper books (CRUDE-SPEC) have no shipments.
@@ -150,6 +157,7 @@ views:
     description: >
       Net open position per book, commodity and delivery month. Already uses only the current
       version of each non-cancelled trade (PENDING trades are included). Positive = long.
+    related: [commodities, prices]
     grain: book, commodity_code, delivery_month
     columns:
       book: Joins to books.book.

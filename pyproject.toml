@@ -6,10 +6,14 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.17.0",
     "duckdb>=1.1",
+    "langgraph>=1.2.25",
+    "openai>=3.63.0",
     "pydantic>=2.8",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
+    "sqlglot>=30.37.0",
 ]
 
 [dependency-groups]
@@ -35,3 +39,5 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["live: calls a real LLM API (skipped unless the API key is set)"]
+addopts = "-m 'not live'"  # never call a paid API by accident; run with: uv run pytest -m live
