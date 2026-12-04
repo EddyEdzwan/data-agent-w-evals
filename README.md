@@ -4,7 +4,7 @@ An agent that answers business questions over a data warehouse, with an evaluati
 
 The domain is a **fully synthetic commodity trading desk**: trades, positions, prices, shipments, counterparties and freight. No real customer data, schemas or naming are used.
 
-> **Status:** 🚧 Work in progress. Phase 0 (repo setup) is done.
+> **Status:** 🚧 Work in progress. Phases 0–1 are done (repo setup, synthetic dataset).
 
 ## Why this exists
 
@@ -31,19 +31,56 @@ Eval harness ──► golden set ──► agent ──► metrics + LLM judge 
 ## Roadmap
 
 - [x] **Phase 0:** Repo setup
-- [ ] **Phase 1:** Synthetic commodity-desk dataset + data dictionary
+- [x] **Phase 1:** Synthetic commodity-desk dataset + data dictionary
 - [ ] **Phase 2:** LangGraph agent with SQL guardrails
 - [ ] **Phase 3:** Eval harness: golden set, metrics, judge calibration, model comparison
 - [ ] **Phase 4:** CI regression gates
 - [ ] **Phase 5:** FastAPI service, TypeScript UI, tracing, scheduled morning brief
 - [ ] **Phase 6:** Deployment-style write-up
 
+## The dataset
+
+A synthetic commodity trading desk covering Jan 2025 – Nov 2026: 10 commodities (crude, products,
+LNG, coal, palm oil, soybeans, base metals, iron ore), 9 books, ~4,000 trades, ~2,900 shipments,
+daily benchmark prices and FX, and weekly freight rates. It is generated from a fixed seed, so
+every run produces the same data.
+
+```mermaid
+erDiagram
+    books ||--o{ traders : "has"
+    books ||--o{ trades : "books"
+    traders ||--o{ trades : "executes"
+    counterparties ||--o{ trades : "faces"
+    commodities ||--o{ trades : "traded"
+    commodities ||--o{ prices : "priced"
+    trades ||--o| shipments : "delivered by"
+    fx_rates }o--o{ trades : "converts"
+```
+
+Like a real customer warehouse, **it is deliberately messy**, and every quirk is documented in
+[`data_dictionary.yaml`](src/data_agent/data/data_dictionary.yaml) and checked by tests:
+
+| Quirk | What a naive query gets wrong |
+|---|---|
+| Amended trades have several versions | Double-counts volumes |
+| Trades can be cancelled, including by a later amendment | Counts trades that never happened |
+| ~1% of commodity codes are lower case | `WHERE commodity_code = 'BRENT'` misses rows |
+| Non-USD trades (MYR, EUR, SGD, AUD, JPY) | Notional summed across currencies |
+| Price gaps on holidays and random days | "Price on date X" returns nothing |
+| Country stored as names *and* ISO codes | Geography breakdowns split in two |
+| Duplicate counterparty master records | Exposure per company understated |
+| Late bookings | Confuses trade date with booking date |
+
+The data dictionary is what the agent reads to understand the warehouse, in the same way a new
+analyst reads the documentation a customer hands over.
+
 ## Repo layout
 
 ```
-src/data_agent/   agent, warehouse access, guardrails
-evals/            golden set, metrics, judge, reports
-data/             synthetic data generator (generated data is gitignored)
+src/data_agent/        agent, warehouse access, guardrails
+src/data_agent/data/   synthetic data generator + data dictionary
+evals/                 golden set, metrics, judge, reports
+data/generated/        generated warehouse (gitignored)
 frontend/         TypeScript chat UI
 tests/            unit tests (LLM mocked)
 docs/             architecture and design notes
@@ -56,6 +93,7 @@ Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 ```bash
 cp .env.example .env    # add your API key(s)
 uv sync
+uv run python -m data_agent.data.generate   # builds data/generated/desk.duckdb (~3s)
 uv run pytest
 ```
 

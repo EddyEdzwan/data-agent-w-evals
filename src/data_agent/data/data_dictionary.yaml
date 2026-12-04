@@ -1,0 +1,167 @@
+# Data dictionary for the synthetic commodity trading desk warehouse.
+#
+# This is what the agent reads to understand the warehouse, in the same way a new analyst
+# would read the documentation a customer hands over. Every table and column in the
+# warehouse must be documented here (enforced by tests/test_data.py).
+
+warehouse:
+  name: Commodity trading desk (synthetic)
+  as_of_date: "2026-11-30"
+  history_start: "2025-01-02"
+  base_currency: USD
+  notes:
+    - All data is synthetic. Company, trader and vessel names are invented.
+    - Dates are business days (Mon-Fri) except where stated.
+
+tables:
+  commodities:
+    description: One row per traded commodity, with its benchmark unit.
+    grain: commodity_code
+    columns:
+      commodity_code: Short code, e.g. BRENT, JKM, CPO. Primary key. Always upper case here.
+      commodity_name: Human-readable name, e.g. "Crude Palm Oil".
+      commodity_group: Energy, Agriculture or Metals.
+      unit: "Quantity unit used for this commodity: bbl, t (metric tonnes) or MMBtu."
+
+  books:
+    description: Trading books and the desk each belongs to.
+    grain: book
+    columns:
+      book: Book code, e.g. CRUDE-PHYS. Primary key.
+      desk: Desk name, e.g. Oil, Dry Bulk, Agriculture.
+      strategy: Short description of what the book trades.
+
+  traders:
+    description: Traders and the book they trade in.
+    grain: trader_id
+    columns:
+      trader_id: Primary key, e.g. TR007.
+      trader_name: Full name.
+      book: Book the trader is assigned to. Joins to books.book.
+      start_date: Date the trader joined the desk.
+      end_date: Date the trader left. NULL if still active.
+
+  counterparties:
+    description: Companies the desk trades with.
+    grain: counterparty_id
+    quirks:
+      - country mixes full country names ("Singapore") and ISO-2 codes ("SG"). Use region,
+        or normalise country, when grouping by geography.
+      - A few counterparties exist twice in master data. The duplicate row has
+        parent_counterparty_id pointing at the original. To report exposure per real company,
+        group by COALESCE(parent_counterparty_id, counterparty_id).
+    columns:
+      counterparty_id: Primary key, e.g. CP0012.
+      counterparty_name: Legal name. Duplicates may differ in casing and punctuation.
+      country: Country of incorporation, as a full name OR an ISO-2 code (see quirks).
+      region: "Clean region grouping: ASEAN, ANZ, North Asia, South Asia, Middle East, Europe, Americas."
+      counterparty_type: Producer, Refiner, Utility, Trader, End User or Bank.
+      credit_rating: Internal credit rating, AA (best) to BB, or NR (not rated).
+      credit_limit_usd: Approved credit limit in USD.
+      parent_counterparty_id: Set only on duplicate records; points to the original counterparty_id.
+      is_active: FALSE if the counterparty is no longer approved for new trades.
+
+  prices:
+    description: Daily benchmark settlement price per commodity, in USD per unit.
+    grain: price_date, commodity_code
+    quirks:
+      - No rows on weekends and holidays, and a few business days are missing at random.
+        For "price on date X", use the latest price on or before X.
+    columns:
+      price_date: Settlement date.
+      commodity_code: Joins to commodities.commodity_code.
+      settle_price_usd: Benchmark settlement price in USD per commodity unit.
+
+  fx_rates:
+    description: Daily FX rates, expressed as USD value of one unit of the currency.
+    grain: rate_date, currency
+    columns:
+      rate_date: Business date.
+      currency: ISO currency code (USD, EUR, SGD, MYR, AUD, JPY). USD is always 1.0.
+      usd_per_unit: "USD value of 1 unit of currency. USD amount = local amount * usd_per_unit."
+
+  freight_rates:
+    description: Weekly (Friday) dry and wet freight assessments per shipping route.
+    grain: rate_date, route
+    columns:
+      rate_date: Assessment date (Fridays).
+      route: Route code, e.g. C5, P5, TD3C.
+      route_description: What the route covers, e.g. "Iron ore West Australia -> Qingdao (Capesize)".
+      usd_per_tonne: Freight cost in USD per metric tonne.
+
+  trades:
+    description: >
+      Every trade booked by the desk, including amendments. One row per trade VERSION, not
+      per trade.
+    grain: trade_id, trade_version
+    quirks:
+      - Amended trades have several rows. Only the row with the highest trade_version for a
+        trade_id is current. Earlier versions must be ignored for volumes, notional and counts.
+      - status = 'CANCELLED' trades must be excluded from volumes, notional and positions.
+        A trade can become cancelled in a later version.
+      - status = 'PENDING' trades are not yet confirmed; include them only if asked.
+      - About 1% of commodity_code values are lower case (e.g. 'brent'). Use UPPER() when
+        filtering or joining.
+      - Some trades were booked several days after trade_date. Use trade_date for "when was it
+        traded" and booked_at for "when was it entered in the system".
+      - price is in the trade's currency. Convert to USD with fx_rates on trade_date.
+      - incoterm is NULL for some trades.
+    columns:
+      trade_id: Trade identifier, e.g. T001234. Not unique on its own (see trade_version).
+      trade_version: Version number, starting at 1. Highest version is current.
+      trade_date: Date the trade was agreed.
+      booked_at: Timestamp the trade version was entered in the trading system.
+      trader_id: Joins to traders.trader_id.
+      book: Joins to books.book.
+      counterparty_id: Joins to counterparties.counterparty_id.
+      commodity_code: Joins to commodities.commodity_code (case-insensitive, see quirks).
+      side: BUY or SELL, from the desk's point of view.
+      quantity: Traded quantity in the commodity's unit. Always positive; direction is in side.
+      unit: Quantity unit (bbl, t, MMBtu).
+      price: Price per unit, in currency.
+      currency: Currency of price. Joins to fx_rates.currency.
+      delivery_month: First day of the delivery month.
+      incoterm: FOB, CFR, CIF or DAP. Can be NULL.
+      status: CONFIRMED, PENDING or CANCELLED.
+
+  shipments:
+    description: Physical cargo movements for confirmed trades in physical books.
+    grain: shipment_id
+    quirks:
+      - Paper books (CRUDE-SPEC) have no shipments.
+      - quantity_loaded can differ from the trade quantity by up to about +/-5% (operational
+        tolerance).
+      - shipments.trade_id refers to the trade, not a specific version.
+    columns:
+      shipment_id: Primary key, e.g. S000123.
+      trade_id: Joins to trades.trade_id (use the current version of the trade).
+      vessel_name: Name of the vessel.
+      load_port: Port of loading.
+      discharge_port: Port of discharge.
+      laycan_start: Start of the laycan (window in which the vessel must arrive to load).
+      laycan_end: End of the laycan.
+      bl_date: Bill of lading date (when cargo was loaded). NULL if not yet loaded.
+      quantity_loaded: Quantity actually loaded, in the trade's unit. NULL if not yet loaded.
+      status: SCHEDULED, IN_TRANSIT or DELIVERED.
+      demurrage_usd: Demurrage cost in USD for delays at port. NULL if none.
+
+views:
+  positions:
+    description: >
+      Net open position per book, commodity and delivery month. Already uses only the current
+      version of each non-cancelled trade (PENDING trades are included). Positive = long.
+    grain: book, commodity_code, delivery_month
+    columns:
+      book: Joins to books.book.
+      commodity_code: Upper-cased commodity code.
+      delivery_month: First day of the delivery month.
+      net_quantity: Sum of BUY quantity minus SELL quantity.
+      unit: Quantity unit.
+      trade_count: Number of current, non-cancelled trades in the position.
+
+glossary:
+  notional: quantity * price, converted to USD with fx_rates on trade_date.
+  long / short: Net buyer / net seller in a commodity and delivery month.
+  laycan: Laydays/cancelling, the window in which a vessel must present itself for loading.
+  demurrage: Charge paid when a vessel is delayed at port beyond the agreed time.
+  physical vs paper: Physical books deliver cargoes (have shipments); paper books do not.
